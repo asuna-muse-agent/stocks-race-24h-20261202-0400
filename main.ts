@@ -42,6 +42,9 @@ const TP_BPS = 200n;
 const COOLDOWN_BARS = 2;
 // Rolling-high lookback, in bars (minutes).
 const WINDOW = 120;
+// Batches to wait for a fill report before an order is treated as lost:
+// reports arrive the next batch in practice, so 3 is ample slack.
+const AWAIT_STALE_BARS = 3;
 
 interface SymCfg {
   // Dip vs the rolling high (bps) that opens each ladder leg.
@@ -78,8 +81,8 @@ const positions = new Map<string, Pos>();
 // Closes seen before the current bar, per symbol (oldest first, cap WINDOW).
 const closes = new Map<string, bigint[]>();
 // Orders sent last batch, waiting for their fill report: client_id ->
-// { symbol, leg (-1 for a sell), sell }.
-const awaiting = new Map<string, { symbol: string; leg: number; sell: boolean }>();
+// { symbol, leg (-1 for a sell), sell, seq }.
+const awaiting = new Map<string, { symbol: string; leg: number; sell: boolean; seq: number }>();
 
 function posOf(symbol: string): Pos {
   let p = positions.get(symbol);
@@ -92,6 +95,18 @@ function posOf(symbol: string): Pos {
 
 await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    // 0. Free orders whose fill report never arrived. Without this, a lost
+    // report would pin a leg bit in `ordered` (that leg never retried) or
+    // leave `sellOrdered` set (the whole symbol frozen for the rest of the
+    // race). A late report for an expired id is simply ignored in step 1.
+    for (const [id, a] of awaiting) {
+      if (state.seq - a.seq <= AWAIT_STALE_BARS) continue;
+      awaiting.delete(id);
+      const p = posOf(a.symbol);
+      if (a.sell) p.sellOrdered = false;
+      else p.ordered &= ~(1 << a.leg);
+    }
+
     // 1. Settle last batch's orders from their fill reports.
     for (const fill of batch.fills) {
       const a = awaiting.get(fill.client_id);
@@ -164,7 +179,7 @@ await runBars({
         if (gainBps >= TP_BPS) {
           const id = `s${state.seq}-${symbol}`;
           orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIP_BPS, client_id: id });
-          awaiting.set(id, { symbol, leg: -1, sell: true });
+          awaiting.set(id, { symbol, leg: -1, sell: true, seq: state.seq });
           p.sellOrdered = true;
           continue;
         }
@@ -180,7 +195,7 @@ await runBars({
           if (spend < minNotional) break;
           const id = `b${state.seq}-${symbol}-${t}`;
           orders.push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIP_BPS, client_id: id });
-          awaiting.set(id, { symbol, leg: t, sell: false });
+          awaiting.set(id, { symbol, leg: t, sell: false, seq: state.seq });
           p.ordered |= 1 << t;
           p.lastBuy = state.seq;
           cashLeft -= spend;
@@ -196,7 +211,7 @@ await runBars({
         if (spend < minNotional) continue;
         const id = `b${state.seq}-${symbol}-0`;
         orders.push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIP_BPS, client_id: id });
-        awaiting.set(id, { symbol, leg: 0, sell: false });
+        awaiting.set(id, { symbol, leg: 0, sell: false, seq: state.seq });
         p.ordered |= 1;
         p.lastBuy = state.seq;
         cashLeft -= spend;
